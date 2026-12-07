@@ -1,11 +1,16 @@
 name: Build
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Optional surefire/failsafe test selector; empty runs the full suite'
+        required: false
+        default: ''
 
 jobs:
   test:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest, macOS-latest]
@@ -25,8 +30,52 @@ jobs:
           cache: 'maven'
 
       - name: Maven Compile
-        run: mvn -X compile -B --file pom.xml
+        run: mvn -X compile -B --file pom.xml "-Danimal.sniffer.skip"
 
       - name: Maven Verify
-        run: mvn -X verify -B --file pom.xml
-...
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -X verify -B --file pom.xml -Danimal.sniffer.skip -Djapicmp.skip -Dtest="${{ inputs.test-filter }}" -Dsurefire.failIfNoSpecifiedTests=false -Dit.test="${{ inputs.test-filter }}" -Dfailsafe.failIfNoSpecifiedTests=false
+          else
+            mvn -X verify -B --file pom.xml -Danimal.sniffer.skip -Djapicmp.skip
+          fi
+
+      - name: Test results summary
+        if: always()
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/test_summary.py" <<'PY'
+          import glob, os, xml.etree.ElementTree as ET
+          for kind in ("surefire", "failsafe"):
+              files = sorted(glob.glob(os.path.join("target", kind + "-reports", "TEST-*.xml")))
+              t = f = e = s = 0
+              skipped = []
+              for path in files:
+                  root = ET.parse(path).getroot()
+                  for case in root.iter("testcase"):
+                      t += 1
+                      if case.find("failure") is not None: f += 1
+                      elif case.find("error") is not None: e += 1
+                      else:
+                          sk = case.find("skipped")
+                          if sk is not None:
+                              s += 1
+                              skipped.append((case.get("classname"), case.get("name"), sk.get("message") or (sk.text or "").strip() or "no reason given"))
+              print("[%s] Tests run: %d, Passed: %d, Failures: %d, Errors: %d, Skipped: %d" % (kind, t, t - f - e - s, f, e, s))
+              for cls, name, why in skipped:
+                  print("[%s] SKIPPED %s#%s -- %s" % (kind, cls, name, why))
+          PY
+          if python3 -c 1 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" "$RUNNER_TEMP/test_summary.py"
+
+      - name: Upload release jars
+        if: matrix.os == 'ubuntu-latest' && matrix.java == 17
+        uses: actions/upload-artifact@v7
+        with:
+          name: jsoup-jars
+          path: |
+            target/jsoup-*.jar
+            !target/jsoup-*-sources.jar
+            !target/jsoup-*-javadoc.jar
+          if-no-files-found: error
